@@ -1,6 +1,6 @@
 # libelsewire
 
-The Elsewire 0.2.0 Rust client handles email sessions, profiles, direct messages, file transfers and inbox synchronization. [Android](https://github.com/elsewire/android) and the standalone verification program share this client. The app polls in the foreground. The selected server operator can read messages and attachments.
+The Elsewire 0.3.0 Rust client handles authentication, account recovery, profiles, direct messages, file transfers and inbox synchronization. [Android](https://github.com/elsewire/android) and the standalone verification program share this client. The app polls in the foreground. The selected server operator can read messages and attachments.
 
 ## Build and check
 
@@ -13,7 +13,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-The host build produces the `elsewire_client` Rust library, a native shared library and the `exchange` test program. [Client tests](tests/client.rs) cover replay after restart, session isolation, malformed batches, receipt ordering, snapshot migration, changed upload sources and corrupt downloads. Transport tests cover redirects and untrusted certificates.
+The host build produces the `elsewire_client` Rust library, a native shared library and the `exchange` and `auth` test programs. [Client tests](tests/client.rs) cover replay after restart, session isolation, malformed batches, receipt ordering, snapshot migration, changed upload sources and corrupt downloads. Transport tests cover redirects and untrusted certificates.
 
 ## Standalone verification
 
@@ -33,6 +33,23 @@ Run `exchange` separately with `--idle-check` to compare a full sync with 60 unc
 
 A `network` error can mean DNS failure, TLS validation failure or an interrupted connection. Check the origin and server trust chain. A `rate_limited` result calls for a delay before trying again. Repeating the test consumes registration capacity.
 
+## Authentication
+
+Run the [authentication harness](src/bin/auth.rs) against a disposable loopback instance with the same public origin. It creates a synthetic key account, signs in with two independent device keys, enrolls TOTP and checks that a used code fails and a fresh one succeeds.
+
+```sh
+cargo run --locked --bin auth -- http://127.0.0.1:18080
+```
+
+The optional `--recovery` argument adds an interactive test. At `TRUST`, wait until both devices have been bound for 72 hours before pressing Enter. The test checks cancellation from the second device and rejection of an early reset. At `DELAY`, wait 24 hours before continuing, within the initiating session's lifetime and before the 48-hour request deadline. The harness verifies that both sessions expire and the key works again without TOTP.
+
+### Integrate sign-in
+
+1. Call `capabilities` and verify the selected origin and instance. Use `password_login`, `key_login` or `passkey_login` for a device-bound session. A nonempty `rp_id` signals server support for passkeys.
+2. For a portable account, pass the passphrase and file bytes separately through `execute_key`. For signup, save the encrypted output of `key_generate` and read it back before `key_signup`. The client protects the Ed25519 seed with Argon2id and AES-256-GCM, binding the file to the instance and origin. Only the public key and signature travel to the server as account proofs.
+3. On `device_proof`, sign the decoded transcript with the device's P-256 key. Submit the DER signature in base64 with `auth_continue` and the returned handle. Keep the operation on the same worker. If the next step is `totp_required`, call `verify_totp` with the new handle and a fresh code. Handles are single-use. Keep proofs, setup secrets and credentials out of logs and snapshots.
+4. Use `security` to poll device trust, pending recovery and activity independently of message catch-up. See [Identity](https://github.com/elsewire/server-identity/tree/v0.3.0#device-trust-and-recovery) for timing and revocation rules.
+
 ## Client boundary
 
 For Rust callers, construct `Http::new(server)` and pass it to `execute(&transport, state, command)`. Android loads `libelsewire_client.so` and calls `org.telegram.tgnet.elsewire.NativeBridge.call(String)` on a serial worker. Queue, retry and download calls use `NativeBridge.transfer(String, AtomicBoolean)` so logout can stop hashing and network operations between chunks. An in-flight request may still complete. The JNI input is a JSON object with the command fields plus `server` and `state`. For example, restore the initial empty view with the following call.
@@ -50,7 +67,7 @@ Use an HTTPS origin without a path. TLS uses rustls, ring and bundled public roo
 | `view` | None | Restore the saved local view |
 | `code` | `email` | Request a verification code |
 | `signup` | `email`, `password`, `code`, `username`, `display_name` | Create an account and session |
-| `login` | `email`, `password` | Start a session |
+| `login` | `email`, `password` | Legacy email sign-in without device binding |
 | `me` | None | Refresh the current profile |
 | `update` | `username`, `display_name`, `bio` | Edit the current profile |
 | `lookup` | `username` | Return `found` and cache a numeric peer ID |
