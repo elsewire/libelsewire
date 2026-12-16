@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
     io::Write,
+    path::Path,
     thread,
     time::Duration,
 };
@@ -244,6 +245,38 @@ impl<'a> Device<'a> {
         Ok(msg.clone())
     }
 
+    fn second_session(&self) -> Check<Self> {
+        let mut other = Self {
+            env: self.env,
+            state: String::new(),
+            id: self.id,
+            username: self.username.clone(),
+            email: self.email.clone(),
+            password: self.password.clone(),
+        };
+        let login = other.run(json!({"op":"login","email":self.email,"password":self.password}))?;
+        ensure(
+            login["me"]["id"] == self.id && login["messages"] == json!([]),
+            "expected a fresh session",
+        )?;
+        ensure(
+            other.token()? != self.token()?,
+            "second login reused session token",
+        )?;
+        Ok(other)
+    }
+
+    fn token(&self) -> Check<Vec<u8>> {
+        let snapshot: Value = serde_json::from_str(&self.state).map_err(|_| "snapshot decode")?;
+        serde_json::from_value(snapshot["token"].clone()).map_err(|_| "token decode")
+    }
+
+    fn download(&mut self, message: &Value, path: &Path, expected: &[u8]) -> Check<()> {
+        self.run(json!({"op":"download","message_id":message["id"],"path":path}))?;
+        let data = std::fs::read(path).map_err(|_| "cannot read download")?;
+        ensure(data == expected, "download differs from source")
+    }
+
     fn verify(&mut self, expected: &[&Value], delivered: bool) -> Check<()> {
         let snapshot = self.run(json!({"op":"sync"}))?;
         let rows = snapshot["messages"].as_array().ok_or("no inbox")?;
@@ -258,6 +291,7 @@ impl<'a> Device<'a> {
                 .ok_or("server ID missing")?;
             ensure(
                 row["text"] == msg["text"]
+                    && row["attachment"] == msg["attachment"]
                     && row["sender"] == msg["sender"]
                     && row["recipient"] == msg["recipient"],
                 "inbox mismatch",
@@ -270,19 +304,33 @@ impl<'a> Device<'a> {
     }
 }
 
+const FILE_SIZE: u64 = 262_161;
+
 fn run() -> Check<()> {
     let mut args = std::env::args().skip(1);
-    let usage =
-        "exchange SERVER_URL MAILPIT_URL [--pause] [--logs FILE] [--capture] [--idle-check]";
+    let usage = "exchange SERVER_URL MAILPIT_URL [--pause] [--logs FILE] [--capture] [--idle-check] [--quota-bytes BYTES]";
     let server = args.next().ok_or(usage)?;
     let mailbox = args.next().ok_or(usage)?;
     let mut idle = false;
     let mut pause = false;
     let mut capture = false;
     let mut logs = None;
+    let mut quota = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--pause" => pause = true,
+            "--quota-bytes" => {
+                let bytes = args
+                    .next()
+                    .ok_or(usage)?
+                    .parse::<u64>()
+                    .map_err(|_| usage)?;
+                ensure(
+                    (FILE_SIZE..2 * FILE_SIZE).contains(&bytes),
+                    "use a server quota of 262161..524321 bytes",
+                )?;
+                quota = Some(bytes);
+            }
             "--idle-check" => idle = true,
             "--capture" => capture = true,
             "--logs" => logs = Some(args.next().ok_or(usage)?),
@@ -319,7 +367,10 @@ fn run() -> Check<()> {
     };
 
     if idle {
-        ensure(!pause && logs.is_none(), "run idle check separately")?;
+        ensure(
+            !pause && logs.is_none() && quota.is_none(),
+            "run idle check separately",
+        )?;
         let mut d = Device::register(&env, "idle")?;
         d.verify(&[], false)?;
         let sync = execute(&env, &d.state, json!({"op":"sync"}));
@@ -355,11 +406,10 @@ fn run() -> Check<()> {
     let submitted = env.check_conflict(&first)?;
     b.verify(&[&first], false)?;
     c.verify(&[], false)?;
-    let outsider: Value = serde_json::from_str(&c.state).map_err(|_| "snapshot decode")?;
     let forbidden = env
         .exchange(&wire::Request {
             version: 1,
-            token: serde_json::from_value(outsider["token"].clone()).map_err(|_| "token decode")?,
+            token: c.token()?,
             op: Some(Op::Delivered(wire::Delivered {
                 message_id: first["id"].as_u64().ok_or("missing ID")?,
             })),
@@ -376,6 +426,36 @@ fn run() -> Check<()> {
     b.verify(&[&first, &reply], true)?;
     println!("Lost response, retry, conflict, private exchange and delivery passed.");
     let offline = a.send(&b)?;
+    let folder = tempfile::tempdir().map_err(|_| "cannot create transfer directory")?;
+    let source = folder.path().join("source");
+    let filename = format!("{}.bin", Uuid::new_v4());
+    let marker = format!("binary-{}", Uuid::new_v4());
+    env.seed(&filename);
+    env.seed(&marker);
+    let mut data = vec![0x80; FILE_SIZE as usize];
+    data[..marker.len()].copy_from_slice(marker.as_bytes());
+    data[FILE_SIZE as usize - 1] = 0xff;
+    std::fs::write(&source, &data).map_err(|_| "cannot stage upload")?;
+    let queue = json!({"op":"queue","peer":b.id,
+        "attachment":{"filename":filename,"mime":"application/octet-stream","path":source}});
+    let queued = a.run(queue.clone())?;
+    env.discard_next_ack.set(true);
+    let result = a.run(json!({"op":"retry","request_id":queued["request_id"]}))?;
+    let file = result["messages"]
+        .as_array()
+        .and_then(|ms| ms.last())
+        .ok_or("file missing")?;
+    let (_, accepted_id) = env
+        .dropped
+        .take()
+        .ok_or("upload response was not dropped")?;
+    ensure(
+        file["id"] == accepted_id
+            && file["attachment"]["filename"] == filename
+            && file["attachment"]["size"] == FILE_SIZE
+            && file["status"] == "accepted",
+        "file retry mismatch",
+    )?;
     if pause {
         println!("RESTART");
         std::io::stdout()
@@ -387,7 +467,31 @@ fn run() -> Check<()> {
             "restart not confirmed",
         )?;
     }
-    let all = [&first, &reply, &offline];
+    let all = [&first, &reply, &offline, file];
+    let mut sender = a.second_session()?;
+    sender.verify(&all, false)?;
+    sender.download(file, &folder.path().join("sender"), &data)?;
+    let mut receiver = b.second_session()?;
+    receiver.verify(&all, false)?;
+    receiver.download(file, &folder.path().join("receiver"), &data)?;
+    // Exercise the server ACL directly. The client also blocks unknown IDs locally.
+    let denied = env
+        .exchange(&wire::Request {
+            version: 1,
+            token: c.token()?,
+            op: Some(Op::Download(wire::Download {
+                message_id: accepted_id,
+                offset: 0,
+            })),
+        })
+        .map_err(|_| "attachment isolation check failed")?;
+    ensure(
+        matches!(denied.result,Some(Reply::Error(e)) if e.code=="not_found"),
+        "unrelated account could fetch an attachment",
+    )?;
+    println!(
+        "Upload retry, independent sender and recipient sessions, download and access denial passed."
+    );
     b.verify(&all, true)?;
     b.verify(&all, true)?;
     a.verify(&all, true)?;
@@ -396,7 +500,7 @@ fn run() -> Check<()> {
     let independent = env
         .exchange(&wire::Request {
             version: 1,
-            token: serde_json::from_value(outsider["token"].clone()).map_err(|_| "token decode")?,
+            token: c.token()?,
             op: Some(Op::Send(submitted)),
         })
         .map_err(|_| "sender binding check failed")?;
@@ -408,10 +512,28 @@ fn run() -> Check<()> {
         "request ID was not scoped to the sender",
     )?;
     let distinct = json!({"id":other.message_id,"sender":c.id,"recipient":b.id,"text":other.text});
-    b.verify(&[&first, &reply, &offline, &distinct], false)?;
+    b.verify(&[&first, &reply, &offline, file, &distinct], false)?;
     a.verify(&all, true)?;
     println!("Third account sender binding passed.");
-    for device in [&mut a, &mut b, &mut c] {
+    if let Some(bytes) = quota {
+        // Keep both files within the per-file limit while crossing the sender quota by one byte.
+        let overflow = bytes - FILE_SIZE + 1;
+        std::fs::write(&source, &data[..overflow as usize])
+            .map_err(|_| "cannot stage quota probe")?;
+        let queued = a.run(queue)?;
+        let result = execute(
+            &env,
+            &a.state,
+            json!({"op":"retry","request_id":queued["request_id"]}),
+        );
+        ensure(
+            result["error"] == "quota_exceeded",
+            "sender quota was not enforced",
+        )?;
+        sender.verify(&all, true)?;
+        println!("Sender quota rejection passed ({bytes} bytes configured).");
+    }
+    for device in [&mut a, &mut b, &mut c, &mut sender, &mut receiver] {
         device.run(json!({"op":"logout"}))?;
     }
     println!("Offline catch-up and deduplication passed.");

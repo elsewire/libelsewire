@@ -99,6 +99,7 @@ fn example(request_id: &str) -> wire::Message {
         delivered: false,
         sender_username: "user1".into(),
         recipient_username: "user2".into(),
+        attachment: None,
     }
 }
 
@@ -378,4 +379,226 @@ fn empty_poll_is_compact_but_sync_and_receipts_remain_durable() {
     }));
     let failed = f.call(json!({"op":"poll"}), "invalid_response");
     assert_eq!(failed["state"], acked["state"]);
+}
+
+fn file_message(request_id: &str, data: &[u8]) -> wire::Message {
+    let mut message = example(request_id);
+    message.text.clear();
+    message.attachment = Some(wire::Attachment {
+        filename: "image ✨.png".into(),
+        mime: "image/png".into(),
+        size: data.len() as u64,
+        sha256: ring::digest::digest(&ring::digest::SHA256, data)
+            .as_ref()
+            .to_vec(),
+    });
+    message
+}
+
+fn stage(path: &std::path::Path) -> Value {
+    json!({"op":"queue", "peer":2, "client_tag":"-32",
+        "attachment":{"filename":"image ✨.png","mime":"image/png","path":path}})
+}
+
+#[test]
+fn upgrade_preserves_text_outbox_and_cursor() {
+    let mut f = Fixture::default();
+    f.login(1);
+    let key = f.queue();
+    let mut legacy: Value = serde_json::from_str(&f.state).unwrap();
+    legacy["version"] = json!(1);
+    legacy["cursor"] = json!(12);
+    f.state = legacy.to_string();
+    let view = f.call(json!({"op":"view"}), "");
+    assert_eq!(view["messages"][0]["request_id"], key);
+    let upgraded: Value = serde_json::from_str(&f.state).unwrap();
+    assert_eq!(upgraded["version"], 2);
+    assert_eq!(upgraded["cursor"], 12);
+    f.respond(Reply::Accepted(example(&key)));
+    f.call(json!({"op":"retry","request_id":key}), "");
+}
+
+#[test]
+fn chunk_replay_after_restart_uses_same_file_and_key() {
+    let mut f = Fixture::default();
+    f.login(1);
+    f.respond(Reply::Profile(profile(2)));
+    f.call(json!({"op":"lookup","username":"user2"}), "");
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("source");
+    let data = vec![3; 262_145];
+    std::fs::write(&path, &data).unwrap();
+    let key = f.call(stage(&path), "")["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(f.state.len() < 2048);
+    assert_eq!(f.call(stage(&path), "")["request_id"], key);
+    f.call(
+        json!({"op":"queue","peer":2,"text":"caption","client_tag":"-32"}),
+        "conflict",
+    );
+    let retry = json!({"op":"retry","request_id":key});
+    f.respond(Reply::Ok(wire::Empty {}));
+    f.pending
+        .borrow_mut()
+        .extend([Err(Error::Network), Err(Error::Network)]);
+    let pending = f.call(retry.clone(), "network");
+    assert_eq!(pending["messages"][0]["attachment_path"], json!(path));
+    let calls = f.requests.borrow();
+    assert_eq!(calls[3], calls[4]);
+    let mut next = Fixture {
+        state: f.state,
+        ..Default::default()
+    };
+    next.respond(Reply::Ok(wire::Empty {}));
+    let accepted = file_message(&key, &data);
+    next.respond(Reply::Accepted(accepted.clone()));
+    let output = next.call(retry, "");
+    assert!(output["messages"][0].get("attachment_path").is_none());
+    assert_eq!(output["messages"][0]["status"], "accepted");
+    assert!(!next.state.contains(path.to_str().unwrap()));
+    assert_eq!(calls[2..4], next.requests.borrow()[..]);
+    for (index, request) in next.requests.borrow().iter().enumerate() {
+        let Some(Op::Upload(upload)) = &request.op else {
+            panic!("expected upload")
+        };
+        assert_eq!(upload.request_id, accepted.request_id);
+        assert_eq!(upload.attachment, accepted.attachment);
+        assert_eq!(upload.recipient, accepted.recipient);
+        assert_eq!(upload.offset, index as u64 * 262_144);
+        assert_eq!(upload.data.len(), if index == 0 { 262_144 } else { 1 });
+    }
+    let mut second = Fixture::default();
+    second.login(1);
+    second.respond(batch(vec![(4, accepted)]));
+    let caught_up = second.call(json!({"op":"sync"}), "");
+    assert_eq!(
+        caught_up["messages"][0]["attachment"],
+        output["messages"][0]["attachment"]
+    );
+    assert_eq!(caught_up["more"], false);
+}
+
+#[test]
+fn attachment_mutations_roll_back_the_entire_batch() {
+    let mut f = Fixture::default();
+    f.login(2);
+    let msg = file_message(&Uuid::new_v4().to_string(), b"payload");
+    let before = f.state.clone();
+    for invalid in [
+        wire::Attachment {
+            filename: " \u{a0}.. ".into(),
+            ..msg.attachment.clone().unwrap()
+        },
+        wire::Attachment {
+            filename: "../escape".into(),
+            ..msg.attachment.clone().unwrap()
+        },
+        wire::Attachment {
+            mime: "image/png\n".into(),
+            ..msg.attachment.clone().unwrap()
+        },
+        wire::Attachment {
+            size: 0,
+            ..msg.attachment.clone().unwrap()
+        },
+        wire::Attachment {
+            size: 2_000_000_001,
+            ..msg.attachment.clone().unwrap()
+        },
+        wire::Attachment {
+            sha256: vec![0; 31],
+            ..msg.attachment.clone().unwrap()
+        },
+        wire::Attachment {
+            sha256: vec![0; 32],
+            ..msg.attachment.clone().unwrap()
+        },
+    ] {
+        let mut bad = msg.clone();
+        bad.attachment = Some(invalid);
+        f.respond(batch(vec![(1, msg.clone()), (2, bad)]));
+        f.call(json!({"op":"sync"}), "invalid_response");
+        assert_eq!(f.state, before);
+    }
+}
+
+#[test]
+fn quota_and_changed_source_are_terminal() {
+    let mut f = Fixture::default();
+    f.login(1);
+    f.respond(Reply::Profile(profile(2)));
+    f.call(json!({"op":"lookup","username":"user2"}), "");
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("source");
+    std::fs::write(&path, b"file").unwrap();
+    let mut queue = stage(&path);
+    for (i, error) in ["quota_exceeded", "file_too_large", "conflict"]
+        .iter()
+        .enumerate()
+    {
+        queue["client_tag"] = json!((i + 1).to_string());
+        let queued = f.call(queue.clone(), "");
+        if *error == "conflict" {
+            std::fs::write(&path, b"edit").unwrap();
+        } else {
+            f.respond(Reply::Error(wire::Failure {
+                code: error.to_string(),
+                retry_after_seconds: 0,
+            }));
+        }
+        let result = f.call(
+            json!({"op":"retry","request_id":queued["request_id"]}),
+            error,
+        );
+        assert_eq!(result["messages"][i]["status"], "failed");
+        assert!(result["messages"][i].get("attachment_path").is_none());
+    }
+    // A definitive rejection has no staged file left to recover on reauthentication.
+    f.call(json!({"op":"expire"}), "");
+    assert!(f.state.is_empty());
+}
+
+#[test]
+fn download_requires_complete_matched_content_and_never_clobbers_files() {
+    let mut f = Fixture::default();
+    f.login(2);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("output");
+    let cmd = json!({"op":"download","message_id":91,"path":path});
+    f.call(cmd.clone(), "not_found");
+    let data = vec![7; 262_146];
+    let msg = file_message(&Uuid::new_v4().to_string(), &data);
+    f.respond(batch(vec![(8, msg)]));
+    f.call(json!({"op":"sync"}), "");
+    let before = f.state.clone();
+    let chunk = |data: &[u8]| {
+        Reply::Chunk(wire::Chunk {
+            data: data.to_vec(),
+        })
+    };
+    for (last, error) in [
+        (Err(Error::Network), "network"),
+        (Ok(chunk(&[7])), "invalid_response"),
+        (Ok(chunk(&[7, 7, 7])), "invalid_response"),
+        (Ok(chunk(&[7, 8])), "invalid_response"),
+    ] {
+        f.respond(chunk(&data[..262_144]));
+        f.pending.borrow_mut().push_back(last);
+        f.call(cmd.clone(), error);
+        assert_eq!(f.state, before);
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
+    }
+    for error in ["", "file_error"] {
+        f.respond(chunk(&data[..262_144]));
+        f.respond(chunk(&data[262_144..]));
+        f.call(cmd.clone(), error);
+        if error.is_empty() {
+            assert_eq!(std::fs::read(&path).unwrap(), data);
+            std::fs::write(&path, b"keep").unwrap();
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+    }
 }

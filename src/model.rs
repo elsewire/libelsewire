@@ -1,4 +1,4 @@
-use crate::Error;
+use crate::{Error, media::Attachment};
 use elsewire_protocol as wire;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -55,6 +55,10 @@ pub(crate) struct Message {
     pub sender: u64,
     pub recipient: u64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<Attachment>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub attachment_path: String,
     pub accepted_at_ms: i64,
     pub status: Status,
 }
@@ -71,7 +75,7 @@ pub(crate) enum Status {
 impl Account {
     pub fn new(origin: &str, me: Profile) -> Self {
         Self {
-            version: 1,
+            version: 2,
             origin: origin.into(),
             token: vec![],
             expires_at_ms: 0,
@@ -110,11 +114,13 @@ impl Account {
         } else {
             (recipient, value.recipient_username)
         };
+        let attachment = value.attachment.map(Attachment::try_from).transpose()?;
         if id == 0
             || id > i64::MAX as u64
             || sender == recipient
             || !incoming && sender != self.me.id
-            || value.text.is_empty()
+            || value.text.trim().is_empty() && attachment.is_none()
+            || value.text.contains('\0')
             || value.text.len() > 4096
             || username.is_empty()
             || value.accepted_at_ms <= 0
@@ -136,11 +142,13 @@ impl Account {
             let old = &mut self.messages[index];
             if old.recipient != recipient
                 || old.text != value.text
+                || old.attachment != attachment
                 || old.id != 0 && (old.id != id || old.accepted_at_ms != value.accepted_at_ms)
             {
                 return Err(Error::InvalidResponse);
             }
             old.id = id;
+            old.attachment_path.clear();
             old.accepted_at_ms = value.accepted_at_ms;
             if old.status != Status::Delivered {
                 old.status = status;
@@ -153,6 +161,8 @@ impl Account {
                 sender,
                 recipient,
                 text: value.text,
+                attachment,
+                attachment_path: String::new(),
                 accepted_at_ms: value.accepted_at_ms,
                 status,
             });
