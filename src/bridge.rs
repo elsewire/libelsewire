@@ -1,7 +1,7 @@
-use crate::{Error, Http, Transport, execute};
+use crate::{Error, Http, Transport, execute_until};
 use jni::{
     EnvUnowned,
-    objects::{JClass, JString},
+    objects::{JClass, JObject, JString},
 };
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -13,6 +13,10 @@ thread_local! {
 }
 
 fn call(input: &str) -> Value {
+    call_until(input, &mut || false)
+}
+
+fn call_until(input: &str, cancelled: &mut dyn FnMut() -> bool) -> Value {
     let Ok(mut command) = serde_json::from_str::<Value>(input) else {
         return json!({"error":Error::InvalidRequest});
     };
@@ -28,10 +32,11 @@ fn call(input: &str) -> Value {
             };
             *cached = Some(http);
         }
-        execute(
+        execute_until(
             cached.as_ref().expect("initialized transport"),
             state.as_str().unwrap_or_default(),
             command,
+            cancelled,
         )
     })
 }
@@ -46,6 +51,27 @@ pub extern "system" fn Java_org_telegram_tgnet_elsewire_NativeBridge_call<'frame
     scope
         .with_env(|env| {
             let output = call(&input.to_string());
+            JString::from_str(env, output.to_string())
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+/// The worker owns the transfer and local references. The UI can request cancellation
+/// without borrowing the HTTP pool or waiting for the worker to process another job.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_telegram_tgnet_elsewire_NativeBridge_transfer<'frame>(
+    mut scope: EnvUnowned<'frame>,
+    _class: JClass<'frame>,
+    input: JString<'frame>,
+    stopping: JObject<'frame>,
+) -> JString<'frame> {
+    scope
+        .with_env(|env| {
+            let output = call_until(&input.to_string(), &mut || {
+                env.call_method(&stopping, jni::jni_str!("get"), jni::jni_sig!("()Z"), &[])
+                    .and_then(|value| value.z())
+                    .unwrap_or(true)
+            });
             JString::from_str(env, output.to_string())
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()

@@ -2,6 +2,7 @@
 //! before passing it to another operation. Never log inputs or outputs.
 
 mod bridge;
+mod media;
 mod model;
 mod transport;
 
@@ -32,6 +33,9 @@ pub enum Error {
     RateLimited,
     Unavailable,
     Network,
+    FileError,
+    FileTooLarge,
+    QuotaExceeded,
     Internal,
 }
 
@@ -66,9 +70,16 @@ enum Command {
     },
     Queue {
         peer: u64,
+        #[serde(default)]
         text: String,
         #[serde(default)]
+        attachment: Option<media::Staged>,
+        #[serde(default)]
         client_tag: String,
+    },
+    Download {
+        message_id: u64,
+        path: String,
     },
     Retry {
         request_id: String,
@@ -88,12 +99,17 @@ struct Output {
 
 struct Client<'a> {
     transport: &'a dyn Transport,
+    cancelled: &'a mut dyn FnMut() -> bool,
     account: Option<Account>,
     output: Output,
 }
 
 impl Client<'_> {
     fn rpc(&mut self, op: Op) -> Result<Reply, Error> {
+        // Logout runs on the same worker. Stop between chunks and before replaying a lost reply.
+        if (self.cancelled)() {
+            return Err(Error::Unauthenticated);
+        }
         let token = match op {
             Op::RequestCode(_) | Op::Signup(_) | Op::Login(_) => Vec::new(),
             _ => self
@@ -179,7 +195,9 @@ impl Client<'_> {
                 account.expires_at_ms = 0;
                 account.cursor = 0;
                 account.receipts.clear();
-                account.messages.retain(|message| message.id == 0);
+                account
+                    .messages
+                    .retain(|message| message.status == Status::Pending);
                 account
                     .peers
                     .retain(|peer| account.messages.iter().any(|m| m.recipient == peer.id));
@@ -228,16 +246,24 @@ impl Client<'_> {
             Command::Queue {
                 peer,
                 text,
+                attachment,
                 client_tag,
             } => {
-                let account = self.active()?;
+                let account = self.account.as_mut().ok_or(Error::Unauthenticated)?;
                 if !account.peers.iter().any(|p| p.id == peer)
-                    || text.trim().is_empty()
+                    || text.trim().is_empty() && attachment.is_none()
                     || text.contains('\0')
                     || text.len() > 4096
                 {
                     return Err(Error::InvalidRequest);
                 }
+                let (attachment, attachment_path) = match attachment {
+                    Some(staged) => {
+                        let (metadata, path) = staged.inspect(self.cancelled)?;
+                        (Some(metadata), path)
+                    }
+                    None => (None, String::new()),
+                };
                 // A stock client may replay a saved send after a process restart.
                 // Keep its local random ID separate from the 128-bit protocol key.
                 if !client_tag.is_empty() {
@@ -253,7 +279,10 @@ impl Client<'_> {
                         .iter()
                         .find(|m| m.sender == account.me.id && m.client_tag == client_tag)
                     {
-                        if previous.recipient != peer || previous.text != text {
+                        if previous.recipient != peer
+                            || previous.text != text
+                            || previous.attachment != attachment
+                        {
                             return Err(Error::Conflict);
                         }
                         self.output.request_id = previous.request_id.clone();
@@ -268,12 +297,15 @@ impl Client<'_> {
                     sender: account.me.id,
                     recipient: peer,
                     text,
+                    attachment,
+                    attachment_path,
                     status: Status::Pending,
                     accepted_at_ms: 0,
                 });
                 self.output.request_id = request_id;
                 Ok(())
             }
+            Command::Download { message_id, path } => self.download(message_id, path.as_ref()),
             Command::Retry { request_id } => self.send(request_id),
             Command::Sync => self.sync(false),
             Command::Poll => self.sync(true),
@@ -293,6 +325,17 @@ impl Client<'_> {
         Ok(())
     }
 
+    fn transmit(&mut self, op: Op) -> Result<Reply, Error> {
+        // Text sends and upload chunks have stable replay keys.
+        let mut result = self.rpc(op.clone());
+        if result == Err(Error::Network) {
+            let jitter = u64::from(Uuid::new_v4().as_bytes()[0]);
+            std::thread::sleep(std::time::Duration::from_millis(150 + jitter));
+            result = self.rpc(op);
+        }
+        result
+    }
+
     fn send(&mut self, request_id: String) -> Result<(), Error> {
         let account = self.active()?;
         let index = account
@@ -305,21 +348,23 @@ impl Client<'_> {
             return Ok(());
         }
         let key = Uuid::parse_str(&request_id).map_err(|_| Error::InvalidState)?;
-        let op = Op::Send(wire::Send {
+        let send = wire::Send {
             recipient: Some(wire::AccountId {
                 instance: account.me.instance.clone(),
                 id: message.recipient,
             }),
             text: message.text.clone(),
             request_id: key.as_bytes().to_vec(),
-        });
-        // Only a send is replayed automatically, always with its original idempotency key.
-        let mut result = self.rpc(op.clone());
-        if result == Err(Error::Network) {
-            let jitter = u64::from(Uuid::new_v4().as_bytes()[0]);
-            std::thread::sleep(std::time::Duration::from_millis(150 + jitter));
-            result = self.rpc(op);
-        }
+        };
+        let result = if let Some(attachment) = message.attachment.clone() {
+            if message.attachment_path.is_empty() {
+                return Err(Error::FileError);
+            }
+            let path = message.attachment_path.clone();
+            self.upload(send, attachment, &path)
+        } else {
+            self.transmit(Op::Send(send))
+        };
         let account = self.active()?;
         match result {
             Ok(Reply::Accepted(ack)) => {
@@ -334,9 +379,15 @@ impl Client<'_> {
             Err(error) => {
                 if matches!(
                     error,
-                    Error::InvalidRequest | Error::Conflict | Error::NotFound
+                    Error::InvalidRequest
+                        | Error::Conflict
+                        | Error::NotFound
+                        | Error::FileError
+                        | Error::QuotaExceeded
+                        | Error::FileTooLarge
                 ) {
                     account.messages[index].status = Status::Failed;
+                    account.messages[index].attachment_path.clear();
                 }
                 Err(error)
             }
@@ -409,16 +460,30 @@ fn expect_ok(reply: Reply) -> Result<(), Error> {
 /// An empty `poll` may return only success and `unchanged: true`. Keep the last
 /// committed snapshot in that case. `sync` always returns a full snapshot.
 pub fn execute(transport: &dyn Transport, state: &str, command: Value) -> Value {
+    execute_until(transport, state, command, &mut || false)
+}
+
+fn execute_until(
+    transport: &dyn Transport,
+    state: &str,
+    command: Value,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Value {
     let account = if state.is_empty() {
         None
     } else {
         match serde_json::from_str::<Account>(state) {
-            Ok(a) if a.version == 1 && a.origin == transport.origin() => Some(a),
+            Ok(mut a) if matches!(a.version, 1 | 2) && a.origin == transport.origin() => {
+                // Older clients must not replay attachment messages as plain text.
+                a.version = 2;
+                Some(a)
+            }
             _ => return json!({"error":Error::InvalidState}),
         }
     };
     let mut client = Client {
         transport,
+        cancelled,
         account,
         output: Output::default(),
     };
