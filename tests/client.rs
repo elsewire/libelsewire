@@ -63,6 +63,7 @@ impl Fixture {
     fn login(&mut self, n: u64) -> Value {
         self.respond(Reply::Session(wire::Session {
             profile: Some(profile(n)),
+            device: None,
             token: vec![7; 32],
             expires_at_ms: 1893456000000,
         }));
@@ -602,3 +603,6 @@ fn download_requires_complete_matched_content_and_never_clobbers_files() {
         assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
     }
 }
+
+#[path = "client/auth.rs"]
+mod auth;

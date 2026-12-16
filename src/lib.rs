@@ -1,9 +1,12 @@
 //! Elsewire's synchronous client boundary. Persist each returned state atomically,
 //! before passing it to another operation. Never log inputs or outputs.
 
+mod auth;
 mod bridge;
+mod keyfile;
 mod media;
 mod model;
+mod security;
 mod transport;
 
 use elsewire_protocol::{self as wire, request::Op, response::Result as Reply};
@@ -106,19 +109,24 @@ struct Client<'a> {
 
 impl Client<'_> {
     fn rpc(&mut self, op: Op) -> Result<Reply, Error> {
+        let public = matches!(op, Op::RequestCode(_) | Op::Signup(_) | Op::Login(_));
+        self.exchange(op, public)
+    }
+
+    fn exchange(&mut self, op: Op, public: bool) -> Result<Reply, Error> {
         // Logout runs on the same worker. Stop between chunks and before replaying a lost reply.
         if (self.cancelled)() {
             return Err(Error::Unauthenticated);
         }
-        let token = match op {
-            Op::RequestCode(_) | Op::Signup(_) | Op::Login(_) => Vec::new(),
-            _ => self
-                .account
+        let token = if public {
+            Vec::new()
+        } else {
+            self.account
                 .as_ref()
                 .filter(|a| a.token.len() == 32)
                 .ok_or(Error::Unauthenticated)?
                 .token
-                .clone(),
+                .clone()
         };
         let request = wire::Request {
             version: 1,
@@ -142,7 +150,28 @@ impl Client<'_> {
         let Reply::Session(session) = self.rpc(op)? else {
             return Err(Error::InvalidResponse);
         };
+        self.install_session(session, None)
+    }
+
+    fn install_session(
+        &mut self,
+        session: wire::Session,
+        instance: Option<&str>,
+    ) -> Result<(), Error> {
         let me = Profile::parse(session.profile)?;
+        if let Some(instance) = instance {
+            if instance != me.instance || session.expires_at_ms <= auth::now_ms()? {
+                return Err(Error::InvalidResponse);
+            }
+            if self
+                .account
+                .as_ref()
+                .is_some_and(|a| a.me.id != me.id || a.me.instance != me.instance)
+            {
+                return Err(Error::Conflict);
+            }
+            security::validate_device(session.device.as_ref().ok_or(Error::InvalidResponse)?)?;
+        }
         if session.token.len() != 32 || session.expires_at_ms <= 0 {
             return Err(Error::InvalidResponse);
         }
@@ -155,6 +184,13 @@ impl Client<'_> {
             self.account = Some(Account::new(self.transport.origin(), me.clone()));
         }
         let account = self.active()?;
+        let device = session.device.map(|d| d.id).unwrap_or_default();
+        if account.security.device != device {
+            account.security = security::Log {
+                device,
+                ..Default::default()
+            };
+        }
         account.me = me;
         account.expires_at_ms = session.expires_at_ms;
         account.token = session.token;
@@ -469,6 +505,38 @@ fn execute_until(
     command: Value,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Value {
+    execute_with_key(transport, state, command, None, cancelled)
+}
+
+/// Use a portable key on the calling thread. Keep the passphrase outside JSON.
+/// Supply an empty file for generation, and an exact exported file for signing.
+pub fn execute_key(
+    transport: &dyn Transport,
+    state: &str,
+    command: Value,
+    passphrase: &[u8],
+    file: &[u8],
+) -> Value {
+    execute_with_key(
+        transport,
+        state,
+        command,
+        Some((passphrase, file)),
+        &mut || false,
+    )
+}
+
+fn execute_with_key(
+    transport: &dyn Transport,
+    state: &str,
+    command: Value,
+    key: Option<(&[u8], &[u8])>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Value {
+    auth::invalidate(
+        transport.origin(),
+        command["op"].as_str().unwrap_or_default(),
+    );
     let account = if state.is_empty() {
         None
     } else {
@@ -487,6 +555,9 @@ fn execute_until(
         account,
         output: Output::default(),
     };
+    if key.is_some() || auth::handles(&command) {
+        return client.authenticate(&command, key);
+    }
     let result = serde_json::from_value(command)
         .map_err(|_| Error::InvalidRequest)
         .and_then(|op| client.run(op));

@@ -14,6 +14,8 @@ pub(crate) struct Account {
     pub messages: Vec<Message>,
     pub cursor: u64,
     pub receipts: Vec<u64>,
+    #[serde(default)]
+    pub security: crate::security::Log,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -84,6 +86,7 @@ impl Account {
             messages: vec![],
             cursor: 0,
             receipts: vec![],
+            security: Default::default(),
         }
     }
 

@@ -1,7 +1,7 @@
-use crate::{Error, Http, Transport, execute_until};
+use crate::{Error, Http, Transport, execute_with_key};
 use jni::{
     EnvUnowned,
-    objects::{JClass, JObject, JString},
+    objects::{JByteArray, JClass, JObject, JString},
 };
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -17,6 +17,14 @@ fn call(input: &str) -> Value {
 }
 
 fn call_until(input: &str, cancelled: &mut dyn FnMut() -> bool) -> Value {
+    dispatch(input, None, cancelled)
+}
+
+fn dispatch(
+    input: &str,
+    key: Option<(&[u8], &[u8])>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Value {
     let Ok(mut command) = serde_json::from_str::<Value>(input) else {
         return json!({"error":Error::InvalidRequest});
     };
@@ -32,10 +40,11 @@ fn call_until(input: &str, cancelled: &mut dyn FnMut() -> bool) -> Value {
             };
             *cached = Some(http);
         }
-        execute_until(
+        execute_with_key(
             cached.as_ref().expect("initialized transport"),
             state.as_str().unwrap_or_default(),
             command,
+            key,
             cancelled,
         )
     })
@@ -68,6 +77,36 @@ pub extern "system" fn Java_org_telegram_tgnet_elsewire_NativeBridge_transfer<'f
     scope
         .with_env(|env| {
             let output = call_until(&input.to_string(), &mut || {
+                env.call_method(&stopping, jni::jni_str!("get"), jni::jni_sig!("()Z"), &[])
+                    .and_then(|value| value.z())
+                    .unwrap_or(true)
+            });
+            JString::from_str(env, output.to_string())
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+/// Copy at most one bounded UTF-8 passphrase and encrypted file from Java.
+/// The caller owns clearing its original arrays.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_telegram_tgnet_elsewire_NativeBridge_key<'frame>(
+    mut scope: EnvUnowned<'frame>,
+    _class: JClass<'frame>,
+    input: JString<'frame>,
+    passphrase: JByteArray<'frame>,
+    file: JByteArray<'frame>,
+    stopping: JObject<'frame>,
+) -> JString<'frame> {
+    scope
+        .with_env(|env| {
+            if !(1..=1024).contains(&passphrase.len(env)?)
+                || !matches!(file.len(env)?, 0 | crate::keyfile::SIZE)
+            {
+                return JString::from_str(env, json!({"error":Error::InvalidRequest}).to_string());
+            }
+            let passphrase = zeroize::Zeroizing::new(env.convert_byte_array(&passphrase)?);
+            let file = env.convert_byte_array(&file)?;
+            let output = dispatch(&input.to_string(), Some((&passphrase, &file)), &mut || {
                 env.call_method(&stopping, jni::jni_str!("get"), jni::jni_sig!("()Z"), &[])
                     .and_then(|value| value.z())
                     .unwrap_or(true)
