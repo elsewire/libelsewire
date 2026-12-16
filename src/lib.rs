@@ -3,6 +3,7 @@
 
 mod auth;
 mod bridge;
+mod community;
 mod keyfile;
 mod media;
 mod model;
@@ -27,6 +28,7 @@ pub enum Error {
     InvalidRequest,
     UnsupportedVersion,
     Unauthenticated,
+    Forbidden,
     InvalidCredentials,
     InvalidCode,
     UsernameTaken,
@@ -495,6 +497,7 @@ fn expect_ok(reply: Reply) -> Result<(), Error> {
 /// snapshot. Preserve the old snapshot on errors that omit the state field.
 /// An empty `poll` may return only success and `unchanged: true`. Keep the last
 /// committed snapshot in that case. `sync` always returns a full snapshot.
+/// Room operations never return a snapshot. Keep their results in memory only.
 pub fn execute(transport: &dyn Transport, state: &str, command: Value) -> Value {
     execute_until(transport, state, command, &mut || false)
 }
@@ -557,6 +560,12 @@ fn execute_with_key(
     };
     if key.is_some() || auth::handles(&command) {
         return client.authenticate(&command, key);
+    }
+    if command["op"]
+        .as_str()
+        .is_some_and(|op| op.starts_with("room_"))
+    {
+        return client.community(&command);
     }
     let result = serde_json::from_value(command)
         .map_err(|_| Error::InvalidRequest)

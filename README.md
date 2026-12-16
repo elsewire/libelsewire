@@ -1,6 +1,6 @@
 # libelsewire
 
-The Elsewire 0.3.0 Rust client handles authentication, account recovery, profiles, direct messages, file transfers and inbox synchronization. [Android](https://github.com/elsewire/android) and the standalone verification program share this client. The app polls in the foreground. The selected server operator can read messages and attachments.
+The Elsewire 0.4.0 Rust client handles authentication, account recovery, profiles, direct messages, groups, channels, file transfers and inbox synchronization. [Android](https://github.com/elsewire/android) and the standalone verification program share this client. The app polls in the foreground. The selected server operator can read messages and attachments.
 
 ## Build and check
 
@@ -29,6 +29,12 @@ To exercise sender quotas on a disposable instance, set the server’s `EW_MEDIA
 
 Add `--pause` to print `RESTART` after the offline send and upload. Restart the services with the same database and object store, wait until healthy, then press Enter. Add `--logs FILE` to scan a nonempty local capture of service logs and metrics at the end of the run. The scan covers exact synthetic addresses, passwords, message text, test filename and file content marker, raw session tokens and common token encodings. It cannot detect every transformation or inspect data outside the supplied capture. Keep the test mailbox out of that capture as it necessarily contains addresses and codes.
 
+Run the [room checks](src/bin/exchange/community.rs) separately on the same disposable stack. The harness registers three accounts, tests posting and moderation in a group and a channel, checks replay after deletion and verifies that removal ends access from both sessions of one account. It also checks that room activity leaves each direct inbox empty.
+
+```sh
+cargo run --locked --bin exchange -- http://127.0.0.1:18080 http://127.0.0.1:18025 --community
+```
+
 Run `exchange` separately with `--idle-check` to compare a full sync with 60 unchanged polls on a fresh account. The byte counts measure JSON returned to the adapter, excluding network traffic.
 
 A `network` error can mean DNS failure, TLS validation failure or an interrupted connection. Check the origin and server trust chain. A `rate_limited` result calls for a delay before trying again. Repeating the test consumes registration capacity.
@@ -48,7 +54,7 @@ The optional `--recovery` argument adds an interactive test. At `TRUST`, wait un
 1. Call `capabilities` and verify the selected origin and instance. Use `password_login`, `key_login` or `passkey_login` for a device-bound session. A nonempty `rp_id` signals server support for passkeys.
 2. For a portable account, pass the passphrase and file bytes separately through `execute_key`. For signup, save the encrypted output of `key_generate` and read it back before `key_signup`. The client protects the Ed25519 seed with Argon2id and AES-256-GCM, binding the file to the instance and origin. Only the public key and signature travel to the server as account proofs.
 3. On `device_proof`, sign the decoded transcript with the device's P-256 key. Submit the DER signature in base64 with `auth_continue` and the returned handle. Keep the operation on the same worker. If the next step is `totp_required`, call `verify_totp` with the new handle and a fresh code. Handles are single-use. Keep proofs, setup secrets and credentials out of logs and snapshots.
-4. Use `security` to poll device trust, pending recovery and activity independently of message catch-up. See [Identity](https://github.com/elsewire/server-identity/tree/v0.3.0#device-trust-and-recovery) for timing and revocation rules.
+4. Use `security` to poll device trust, pending recovery and activity independently of message catch-up. See [Identity](https://github.com/elsewire/server-identity/tree/v0.4.0#device-trust-and-recovery) for timing and revocation rules.
 
 ## Client boundary
 
@@ -78,6 +84,33 @@ Use an HTTPS origin without a path. TLS uses rustls, ring and bundled public roo
 | `poll` | None | Like `sync`, with a compact result when nothing changes |
 | `expire` | None | Remove an invalid token and retain only an unfinished outbox for reauthentication |
 | `logout` | None | Attempt server revocation and clear the local session |
+
+### Groups and channels
+
+Use the active session for each command. Room operations return **no `state` field**, even on failure. Keep the existing snapshot and hold room data in memory for the active account. Refresh with `room_list` or `room_open` while viewing. Room activity does not advance the direct inbox cursor or generate delivery receipts.
+
+| Operation | Additional fields | Effect |
+| --- | --- | --- |
+| `room_list` | None | Return `rooms` in descending ID order |
+| `room_create` | `kind` (`group` or `channel`), `title`, `request_id` | Create a private room as owner |
+| `room_open` | `room_id` | Read current membership and recent posts |
+| `room_set_member` | `room_id`, `target`, `role` (`member`, `admin` or `removed`) | Add as a member, change a role or remove an account |
+| `room_post` | `room_id`, `text`, `request_id` | Publish text |
+| `room_delete_post` | `room_id`, `post_id` | Remove a post from visible history |
+
+IDs are positive signed 64-bit numbers scoped to the current instance. For additions, use `lookup`, confirm the resolved account and pass `found.id` as `target`. Titles are trimmed and limited to 128 UTF-8 bytes. Text is preserved up to 4096 UTF-8 bytes. Neither accepts blank values or NUL. Generate one random UUID per create or post and reuse it with identical fields after an ambiguous failure. A changed replay can return `conflict`. For example, a post request looks like this.
+
+```json
+{"op":"room_post","room_id":7,"text":"Chapter one","request_id":"b821ef40-7ef7-41aa-b851-15c22b8125c6"}
+```
+
+Success sets `error` to the empty string. Admins and members can leave with `room_set_member`, their own ID as `target` and `role` set to `removed`. Owners cannot leave. Leaving returns the remaining `rooms`, in the same format as `room_list`. Each summary in `rooms` contains `id`, `kind`, `title` and the caller's `role`.
+
+Other operations on a room return `detail` with that summary under `room`, active `members` and up to 64 visible `posts` in ascending ID order. Members carry `profile` and `role`. Posts carry `id`, `author`, `text` and `accepted_at_ms`. Both profile objects contain `id`, `instance`, `username`, `display_name` and `bio`. Display name and bio may be empty. A room admits up to 64 accounts and an account can belong to 64 rooms.
+
+All members can post in groups. Only the owner and admins can post in channels. Authors can delete their own posts. Admins can also remove ordinary members and delete their posts while they remain members. The owner can manage all other roles and delete any post. Owners can add accounts directly, including former members, without invitation approval. New members can read recent history. Removal blocks future server access and leaves earlier posts and downloaded copies intact.
+
+On `forbidden`, refresh the role before offering another action. A `not_found` error can mean a missing target, a missing post or lost room access. Discard stale detail and check access with `room_open`. Clear all room views when the session changes.
 
 ### File and media transfers
 
