@@ -1,0 +1,103 @@
+use crate::{Error, Http, Transport, execute};
+use jni::{
+    EnvUnowned,
+    objects::{JClass, JString},
+};
+use serde_json::{Value, json};
+use std::cell::RefCell;
+
+thread_local! {
+    // Android serializes requests per account. Keep at most one connection pool
+    // per worker. Credentials are only ever attached to individual RPC bodies.
+    static HTTP: RefCell<Option<Http>> = const { RefCell::new(None) };
+}
+
+fn call(input: &str) -> Value {
+    let Ok(mut command) = serde_json::from_str::<Value>(input) else {
+        return json!({"error":Error::InvalidRequest});
+    };
+    let state = command
+        .get_mut("state")
+        .map(Value::take)
+        .unwrap_or_default();
+    HTTP.with_borrow_mut(|cached| {
+        let server = command["server"].as_str().unwrap_or_default();
+        if cached.as_ref().is_none_or(|http| http.origin() != server) {
+            let Ok(http) = Http::new(server) else {
+                return json!({"error":Error::InvalidServer});
+            };
+            *cached = Some(http);
+        }
+        execute(
+            cached.as_ref().expect("initialized transport"),
+            state.as_str().unwrap_or_default(),
+            command,
+        )
+    })
+}
+
+/// JNI owns the thread and local references for the duration of this call only.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_telegram_tgnet_elsewire_NativeBridge_call<'frame>(
+    mut scope: EnvUnowned<'frame>,
+    _class: JClass<'frame>,
+    input: JString<'frame>,
+) -> JString<'frame> {
+    scope
+        .with_env(|env| {
+            let output = call(&input.to_string());
+            JString::from_str(env, output.to_string())
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        thread,
+        time::Duration,
+    };
+
+    #[test]
+    fn serial_calls_reuse_a_connection_and_still_validate_other_origins() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let handle = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(socket);
+            for _ in 0..2 {
+                let mut length = None;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+                let mut body = vec![0; length.unwrap()];
+                reader.read_exact(&mut body).unwrap();
+                // Response.ok with an empty message body.
+                reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n\x52\x00")
+                    .unwrap();
+            }
+        });
+        let input = json!({"op":"code", "server":server, "email":"trial@example.test"});
+        assert_eq!(call(&input.to_string())["error"], "");
+        let invalid =
+            json!({"op":"code", "server":"http://example.test", "email":"trial@example.test"});
+        assert_eq!(call(&invalid.to_string())["error"], "invalid_server");
+        assert_eq!(call(&input.to_string())["error"], "");
+        handle.join().unwrap();
+    }
+}
