@@ -1,4 +1,7 @@
 //! Exercise the client and a disposable standalone deployment with synthetic accounts.
+#[path = "exchange/community.rs"]
+mod community;
+
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -308,10 +311,11 @@ const FILE_SIZE: u64 = 262_161;
 
 fn run() -> Check<()> {
     let mut args = std::env::args().skip(1);
-    let usage = "exchange SERVER_URL MAILPIT_URL [--pause] [--logs FILE] [--capture] [--idle-check] [--quota-bytes BYTES]";
+    let usage = "exchange SERVER_URL MAILPIT_URL [--pause] [--logs FILE] [--capture] [--idle-check] [--community] [--quota-bytes BYTES]";
     let server = args.next().ok_or(usage)?;
     let mailbox = args.next().ok_or(usage)?;
     let mut idle = false;
+    let mut rooms = false;
     let mut pause = false;
     let mut capture = false;
     let mut logs = None;
@@ -331,6 +335,7 @@ fn run() -> Check<()> {
                 )?;
                 quota = Some(bytes);
             }
+            "--community" => rooms = true,
             "--idle-check" => idle = true,
             "--capture" => capture = true,
             "--logs" => logs = Some(args.next().ok_or(usage)?),
@@ -366,6 +371,13 @@ fn run() -> Check<()> {
         seeds: RefCell::default(),
     };
 
+    if rooms {
+        ensure(
+            !idle && !pause && logs.is_none() && quota.is_none(),
+            "run the community check separately",
+        )?;
+        return community::run(&env);
+    }
     if idle {
         ensure(
             !pause && logs.is_none() && quota.is_none(),
