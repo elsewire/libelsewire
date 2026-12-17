@@ -21,6 +21,10 @@ pub struct Http {
 impl Http {
     /// Select an instance. Plain HTTP is restricted to local development targets.
     pub fn new(server: &str) -> Result<Self, Error> {
+        Self::with_timeout(server, Duration::from_secs(10))
+    }
+
+    pub(crate) fn with_timeout(server: &str, timeout: Duration) -> Result<Self, Error> {
         let mut url = Url::parse(server).map_err(|_| Error::InvalidServer)?;
         if url.scheme() == "http" && url.host_str() == Some("localhost") {
             // Keep the development exemption independent of DNS.
@@ -56,7 +60,7 @@ impl Http {
             .proxy(None)
             .max_redirects(0)
             .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(10)))
+            .timeout_global(Some(timeout))
             .build()
             .into();
         Ok(Self {

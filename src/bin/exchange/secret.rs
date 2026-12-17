@@ -28,7 +28,7 @@ fn inbox(device: &Device<'_>, claimed: Vec<u8>) -> Check<Vec<wire::SecretEnvelop
     }
 }
 
-fn pair(device: &mut Device<'_>, peer: &Device<'_>, card: &Value) -> Check<()> {
+pub(super) fn pair(device: &mut Device<'_>, peer: &Device<'_>, card: &Value) -> Check<()> {
     device.run(json!({"op":"lookup","username":peer.username}))?;
     let result = device.run(json!({"op":"secret_pair","peer":peer.id,"card":card}))?;
     ensure(

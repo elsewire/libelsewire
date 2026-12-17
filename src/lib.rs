@@ -8,6 +8,7 @@ mod keyfile;
 mod media;
 mod model;
 mod secret_chat;
+pub use secret_chat::voice::voice;
 mod security;
 mod transport;
 
@@ -576,11 +577,10 @@ fn execute_with_key(
         None
     } else {
         match serde_json::from_str::<Account>(state) {
-            Ok(mut a)
-                if matches!(a.version, 1..=3)
-                    && a.origin == transport.origin()
-                    && a.valid_secret_state() =>
-            {
+            Ok(mut a) if matches!(a.version, 1..=3) && a.origin == transport.origin() => {
+                if !a.restore_secret_state() {
+                    return json!({"error":Error::InvalidState});
+                }
                 // Older clients must not replay attachment messages as plain text.
                 a.version = a.version.max(2);
                 Some(a)
