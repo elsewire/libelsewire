@@ -608,3 +608,5 @@ fn download_requires_complete_matched_content_and_never_clobbers_files() {
 mod auth;
 #[path = "client/community.rs"]
 mod community;
+#[path = "client/secret.rs"]
+mod secret;

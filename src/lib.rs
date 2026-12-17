@@ -7,6 +7,7 @@ mod community;
 mod keyfile;
 mod media;
 mod model;
+mod secret_chat;
 mod security;
 mod transport;
 
@@ -91,6 +92,22 @@ enum Command {
     },
     Sync,
     Poll,
+    SecretInit,
+    SecretPair {
+        peer: u64,
+        card: String,
+    },
+    SecretPreference {
+        enabled: bool,
+    },
+    SecretQueue {
+        peer: u64,
+        text: String,
+    },
+    SecretRetry {
+        request_id: String,
+    },
+    SecretPoll,
 }
 
 #[derive(Default)]
@@ -195,6 +212,9 @@ impl Client<'_> {
         }
         account.me = me;
         account.expires_at_ms = session.expires_at_ms;
+        if account.token != session.token {
+            account.secret = Default::default();
+        }
         account.token = session.token;
         Ok(())
     }
@@ -229,6 +249,7 @@ impl Client<'_> {
                 // A server-rejected token cannot recover the session. Keep just the
                 // unsent outbox and its peer IDs for a fresh login on this instance.
                 let account = self.active()?;
+                account.secret = Default::default();
                 account.token.clear();
                 account.expires_at_ms = 0;
                 account.cursor = 0;
@@ -277,6 +298,7 @@ impl Client<'_> {
                 }
                 if peer.id != account.me.id {
                     account.upsert(peer.clone());
+                    account.secret.record_lookup(peer.id);
                 }
                 self.output.found = Some(peer);
                 Ok(())
@@ -347,6 +369,15 @@ impl Client<'_> {
             Command::Retry { request_id } => self.send(request_id),
             Command::Sync => self.sync(false),
             Command::Poll => self.sync(true),
+            Command::SecretInit => self.active()?.init_secret(),
+            Command::SecretPair { peer, card } => self.active()?.pair_secret(peer, &card),
+            Command::SecretPreference { enabled } => self.active()?.prefer_secret(enabled),
+            Command::SecretQueue { peer, text } => {
+                self.output.request_id = self.active()?.queue_secret(peer, text)?;
+                Ok(())
+            }
+            Command::SecretRetry { request_id } => self.send_secret(&request_id),
+            Command::SecretPoll => self.poll_secret(),
         }
     }
 
@@ -474,6 +505,7 @@ impl Client<'_> {
         json!({
             "error": result.err().map(|e|json!(e)).unwrap_or(json!("")),
             "state": a.and_then(|a|serde_json::to_string(a).ok()).unwrap_or_default(),
+            "secret":a.map_or_else(secret_chat::View::default, Account::secret_view),
             "me":a.map(|a| &a.me),
             "peers":a.map_or(&[][..],|a|&a.peers),
             "messages":a.map_or(&[][..],|a|&a.messages),
@@ -495,7 +527,7 @@ fn expect_ok(reply: Reply) -> Result<(), Error> {
 
 /// Execute one command on a caller-selected transport, returning an updated
 /// snapshot. Preserve the old snapshot on errors that omit the state field.
-/// An empty `poll` may return only success and `unchanged: true`. Keep the last
+/// An empty `poll` or `secret_poll` may return only success and `unchanged: true`. Keep the last
 /// committed snapshot in that case. `sync` always returns a full snapshot.
 /// Room operations never return a snapshot. Keep their results in memory only.
 pub fn execute(transport: &dyn Transport, state: &str, command: Value) -> Value {
@@ -544,9 +576,13 @@ fn execute_with_key(
         None
     } else {
         match serde_json::from_str::<Account>(state) {
-            Ok(mut a) if matches!(a.version, 1 | 2) && a.origin == transport.origin() => {
+            Ok(mut a)
+                if matches!(a.version, 1..=3)
+                    && a.origin == transport.origin()
+                    && a.valid_secret_state() =>
+            {
                 // Older clients must not replay attachment messages as plain text.
-                a.version = 2;
+                a.version = a.version.max(2);
                 Some(a)
             }
             _ => return json!({"error":Error::InvalidState}),
