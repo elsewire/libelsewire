@@ -16,7 +16,7 @@ pub(crate) struct Account {
     pub receipts: Vec<u64>,
     #[serde(default)]
     pub security: crate::security::Log,
-    #[serde(default)]
+    #[serde(default = "crate::secret_chat::State::legacy")]
     pub secret: crate::secret_chat::State,
 }
 

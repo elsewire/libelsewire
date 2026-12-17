@@ -320,3 +320,156 @@ fn preference_limits_and_session_termination() {
     assert_eq!(expired["messages"][0]["text"], "pending cloud outbox");
     a.call(json!({"op":"secret_init"}), "unauthenticated");
 }
+
+#[test]
+fn restored_pins_and_outbox_must_match_the_session() {
+    let (mut a, _) = device(1, 11);
+    let (_, bob) = device(2, 22);
+    let (_, charlie) = device(3, 33);
+    pair(&mut a, 2, &bob);
+    pair(&mut a, 3, &charlie);
+    let queued = a.call(json!({"op":"secret_queue","peer":2,"text":"pending"}), "");
+    let snapshot: Value = serde_json::from_str(&a.state).unwrap();
+    let mut duplicates = snapshot["secret"]["messages"].clone();
+    duplicates
+        .as_array_mut()
+        .unwrap()
+        .push(snapshot["secret"]["messages"][0].clone());
+    for (path, value) in [
+        ("/secret/lookups", json!([3])),
+        (
+            "/secret/peers/0/origin",
+            json!("https://other.example.test"),
+        ),
+        ("/secret/peers/0/instance", json!("other.example.test")),
+        ("/secret/peers/0/id", json!(1)),
+        ("/secret/peers/0/id", json!(3)),
+        ("/secret/peers/0/public", json!(vec![0; 32])),
+        ("/secret/peers/0/mailbox", json!(vec![0; 32])),
+        (
+            "/secret/peers/0/public",
+            snapshot["secret"]["device"]["card"]["public"].clone(),
+        ),
+        (
+            "/secret/peers/0/public",
+            snapshot["secret"]["peers"][1]["public"].clone(),
+        ),
+        (
+            "/secret/peers/0/mailbox",
+            snapshot["secret"]["peers"][1]["mailbox"].clone(),
+        ),
+        ("/secret/messages", duplicates),
+        ("/secret/messages/0/peer", json!(4)),
+        ("/secret/messages/0/outgoing", json!(false)),
+        ("/secret/messages/0/text", json!("changed length")),
+        ("/secret/messages/0/text", json!("   \u{0}   ")),
+        ("/secret/messages/0/pending", json!([])),
+        (
+            "/secret/messages/0/request_id",
+            json!(Uuid::nil().to_string()),
+        ),
+        (
+            "/secret/messages/0/request_id",
+            json!("0123456789ab4abc8def0123456789ab"),
+        ),
+        ("/secret/cursor", json!(u64::MAX)),
+        ("/peers/0/instance", json!("other.example.test")),
+    ] {
+        let mut damaged = snapshot.clone();
+        *damaged.pointer_mut(path).unwrap() = value;
+        let retry = json!({"op":"secret_retry","request_id":queued["request_id"]});
+        assert_eq!(
+            execute(&a, &damaged.to_string(), retry),
+            json!({"error":"invalid_state"}),
+            "{path}"
+        );
+    }
+    a.respond(page(vec![], false));
+    a.call(
+        json!({"op":"secret_retry","request_id":queued["request_id"]}),
+        "",
+    );
+}
+
+#[test]
+fn invalid_envelopes_do_not_reserve_replay_keys_or_stall_a_full_page() {
+    let (mut a, alice) = device(1, 11);
+    let (mut b, bob) = device(2, 22);
+    pair(&mut a, 2, &bob);
+    pair(&mut b, 1, &alice);
+    let good = send(&mut a, "authenticated");
+    let mut envelopes: Vec<_> = (1..=50)
+        .map(|id| wire::SecretEnvelope { id, ..good.clone() })
+        .collect();
+    for (i, envelope) in envelopes[..49].iter_mut().enumerate() {
+        match i % 9 {
+            0 => envelope.sender = None,
+            1 => envelope.sender_mailbox.truncate(31),
+            2 => envelope.request_id.truncate(15),
+            3 => envelope.request_id[6] = 0x70,
+            4 => envelope.request_id[8] = 0xff,
+            5 => envelope.ciphertext.resize(4145, 0),
+            6 => envelope.ciphertext.truncate(48),
+            7 => envelope.ciphertext[..32].fill(0),
+            _ => *envelope.ciphertext.last_mut().unwrap() ^= 1,
+        }
+    }
+    let poll = json!({"op":"secret_poll"});
+    let saved = b.state.clone();
+    for id in [0, 1, u64::MAX] {
+        b.respond(page(
+            vec![good.clone(), wire::SecretEnvelope { id, ..good.clone() }],
+            false,
+        ));
+        b.call(poll.clone(), "invalid_response");
+        assert_eq!(b.state, saved);
+    }
+    b.respond(page(envelopes, true));
+    let received = b.call(poll.clone(), "");
+    assert_eq!(received["secret"]["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(received["secret"]["messages"][0]["text"], "authenticated");
+    b.respond(page(vec![wire::SecretEnvelope { id: 51, ..good }], false));
+    assert_eq!(b.call(poll, "")["secret"], received["secret"]);
+    assert_eq!(last(&b), Action::Poll(wire::SecretPoll { after: 50 }));
+}
+
+#[test]
+fn only_legacy_snapshots_can_omit_secret_state() {
+    let (a, _) = device(1, 11);
+    let mut snapshot: Value = serde_json::from_str(&a.state).unwrap();
+    snapshot.as_object_mut().unwrap().remove("secret");
+    let view = json!({"op":"view"});
+    assert_eq!(
+        execute(&a, &snapshot.to_string(), view.clone()),
+        json!({"error":"invalid_state"})
+    );
+    for version in [1, 2] {
+        snapshot["version"] = json!(version);
+        let result = execute(&a, &snapshot.to_string(), view.clone());
+        assert_eq!(result["error"], "");
+        assert_eq!(result["secret"]["card"], "");
+    }
+}
+
+#[test]
+fn replay_scope_is_sender_and_request_even_after_restoring_history() {
+    let (mut a, _) = device(1, 11);
+    let (_, bob) = device(2, 22);
+    let (_, charlie) = device(3, 33);
+    pair(&mut a, 2, &bob);
+    pair(&mut a, 3, &charlie);
+    a.call(json!({"op":"secret_queue","peer":2,"text":"pending"}), "");
+    let mut snapshot: Value = serde_json::from_str(&a.state).unwrap();
+    let mut incoming = snapshot["secret"]["messages"][0].clone();
+    incoming.as_object_mut().unwrap().remove("pending");
+    incoming["outgoing"] = json!(false);
+    for (peer, expected) in [(2, ""), (3, ""), (2, "invalid_state")] {
+        incoming["peer"] = json!(peer);
+        snapshot["secret"]["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(incoming.clone());
+        let reply = execute(&a, &snapshot.to_string(), json!({"op":"view"}));
+        assert_eq!(reply["error"], expected);
+    }
+}

@@ -3,6 +3,8 @@
 mod community;
 #[path = "exchange/secret.rs"]
 mod secret;
+#[path = "exchange/voice.rs"]
+mod voice;
 
 use base64::{
     Engine,
@@ -313,12 +315,13 @@ const FILE_SIZE: u64 = 262_161;
 
 fn run() -> Check<()> {
     let mut args = std::env::args().skip(1);
-    let usage = "exchange SERVER_URL MAILPIT_URL [--pause] [--logs FILE] [--capture] [--idle-check] [--community] [--secret-chats] [--quota-bytes BYTES]";
+    let usage = "exchange SERVER_URL MAILPIT_URL [--pause] [--logs FILE] [--capture] [--idle-check] [--community] [--secret-chats] [--voice] [--quota-bytes BYTES]";
     let server = args.next().ok_or(usage)?;
     let mailbox = args.next().ok_or(usage)?;
     let mut idle = false;
     let mut rooms = false;
     let mut secret_chats = false;
+    let mut calls = false;
     let mut pause = false;
     let mut capture = false;
     let mut logs = None;
@@ -339,6 +342,7 @@ fn run() -> Check<()> {
                 quota = Some(bytes);
             }
             "--community" => rooms = true,
+            "--voice" => calls = true,
             "--secret-chats" => secret_chats = true,
             "--idle-check" => idle = true,
             "--capture" => capture = true,
@@ -375,6 +379,19 @@ fn run() -> Check<()> {
         seeds: RefCell::default(),
     };
 
+    if calls {
+        ensure(
+            !secret_chats
+                && !rooms
+                && !idle
+                && !pause
+                && !capture
+                && logs.is_none()
+                && quota.is_none(),
+            "run the voice check separately",
+        )?;
+        return voice::run(&env);
+    }
     if secret_chats {
         ensure(
             !rooms && !idle && !pause && !capture && logs.is_none() && quota.is_none(),

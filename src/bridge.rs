@@ -28,6 +28,9 @@ fn dispatch(
     let Ok(mut command) = serde_json::from_str::<Value>(input) else {
         return json!({"error":Error::InvalidRequest});
     };
+    if command["op"] == "voice" {
+        return crate::voice(command);
+    }
     let state = command
         .get_mut("state")
         .map(Value::take)
