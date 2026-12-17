@@ -1,6 +1,6 @@
 # libelsewire
 
-The Elsewire 0.6.0 Rust client handles authentication, account recovery, profiles, direct messages, groups, channels, file transfers and inbox synchronization. [Android](https://github.com/elsewire/android), [Desktop](https://github.com/elsewire/desktop) and the verification programs share this client. The server operator can read cloud messages and attachments. [Secret Chats](#secret-chats-preview) add opt-in, end-to-end encrypted text for two paired sessions.
+The Elsewire 0.7.0 Rust client handles authentication, account recovery, profiles, direct messages, groups, channels, file transfers and inbox synchronization. [Android](https://github.com/elsewire/android), [Desktop](https://github.com/elsewire/desktop) and the verification programs share this client. The server operator can read cloud messages and attachments. [Secret Chats](#secret-chats-preview) add opt-in, end-to-end encrypted text and [voice calls](#voice-calls) for two paired sessions.
 
 ## Build and check
 
@@ -41,6 +41,12 @@ Run the [Secret Chats checks](src/bin/exchange/secret.rs) with `--secret-chats`.
 cargo run --locked --bin exchange -- http://127.0.0.1:18080 http://127.0.0.1:18025 --secret-chats
 ```
 
+Run the [voice check](src/bin/exchange/voice.rs) with two local workers. It sends synthetic PCM both ways for all four contact choices and checks that only mutual consent permits loopback UDP. This test needs no audio hardware.
+
+```sh
+cargo run --locked --bin exchange -- http://127.0.0.1:18080 http://127.0.0.1:18025 --voice
+```
+
 Run `exchange` separately with `--idle-check` to compare a full sync with 60 unchanged polls on a fresh account. The byte counts measure JSON returned to the adapter, excluding network traffic.
 
 A `network` error can mean DNS failure, TLS validation failure or an interrupted connection. Check the origin and server trust chain. A `rate_limited` result calls for a delay before trying again. Repeating the test consumes registration capacity.
@@ -60,7 +66,7 @@ The optional `--recovery` argument adds an interactive test. At `TRUST`, wait un
 1. Call `capabilities` and verify the selected origin and instance. Use `password_login`, `key_login` or `passkey_login` for a device-bound session. A nonempty `rp_id` signals server support for passkeys.
 2. For a portable account, pass the passphrase and file bytes separately through `execute_key`. For signup, save the encrypted output of `key_generate` and read it back before `key_signup`. The client protects the Ed25519 seed with Argon2id and AES-256-GCM, binding the file to the instance and origin. Only the public key and signature travel to the server as account proofs.
 3. On `device_proof`, sign the decoded transcript with the device's P-256 key. Submit the DER signature in base64 with `auth_continue` and the returned handle. Keep the operation on the same worker. If the next step is `totp_required`, call `verify_totp` with the new handle and a fresh code. Handles are single-use. Keep proofs, setup secrets and credentials out of logs and snapshots.
-4. Use `security` to poll device trust, pending recovery and activity independently of message catch-up. See [Identity](https://github.com/elsewire/server-identity/tree/v0.6.0#device-trust-and-recovery) for timing and revocation rules.
+4. Use `security` to poll device trust, pending recovery and activity independently of message catch-up. See [Identity](https://github.com/elsewire/server-identity/tree/v0.7.0#device-trust-and-recovery) for timing and revocation rules.
 
 ## Client boundary
 
@@ -107,6 +113,19 @@ The [envelope implementation](src/secret_chat/crypto.rs) uses [RFC 9180](https:/
 Initialization and preference changes advance the snapshot to version 3. Older clients reject this version. The snapshot contains private keys, session credentials and plaintext history. Protect it with authenticated encryption and keep it on this device. A copy can impersonate the session. Logout, `expire` and a replacement login discard keys, pins, preferences, pending Secret Chats sends and local private history. Re-establish pairing with new sessions on both ends when replacing a pinned card.
 
 Check `expires_at_ms` before displaying cached data. At the local deadline the library returns an empty Secret Chats view and rejects Secret Chat commands. This check leaves the opaque snapshot intact. On expiry or session rejection, clear cached views, call `expire` and commit the resulting state before signing in again.
+
+### Voice calls
+
+Use [`elsewire_client::voice`](src/secret_chat/voice.rs) on a dedicated thread for one foreground Secret Chat. Android uses `NativeBridge.call` on that same worker. Every command takes `"op":"voice"` and an `action`. Voice results are transient. Never persist or log them.
+
+1. Send `open` with the canonical `server`, committed version 3 `state` string, pinned numeric `peer` and boolean `contact`. Default to false. Pairing alone grants no permission to share a local address. Close and reopen on consent changes.
+2. Use `dial` to call, `answer` to accept a ringing call and `hangup` to decline or end it. On success, inspect `phase` and `route`. Send `{"op":"voice","action":"tick"}` every second while idle, every 200 ms while dialing or ringing and every 40 ms while connected. Allow for time spent in the call and skip missed ticks.
+3. Only while connected, pass optional `pcm` on ticks and play any returned `pcm`. Each block is standard padded base64 over 640 bytes of signed little-endian PCM16, mono at 8 kHz. On mute, release capture, discard pending input and send silence. Keep playback active.
+4. Stop audio and send `close` on exit, lock or session change. An `error` drops the worker’s call state. Close before starting over.
+
+[HPKE signaling](src/secret_chat/voice/signal.rs) binds a fresh Noise handshake to the verified cards and call ID. Offers expire after 30 seconds. A process restart clears replay memory and can allow a recent offer to ring again. [Media](src/secret_chat/voice/media.rs) uses authenticated counters and starts on `relay`. Only mutual contact consent allows encrypted candidate exchange and UDP probes. Each peer learns the other’s local address and port. HTTPS uses private IPv4 addresses with matching first three octets and TTL 1. HTTP development uses loopback. A verified round trip permits `direct`. Loss of proof returns audio to the relay.
+
+Even direct calls check Core about once a second. Voice HTTP requests can block for one second. A 12-second loss of peer or relay contact ends the call, checked at worker boundaries. Connected calls last up to 30 minutes. The relay sees mailboxes, timing and sizes. Audio can break up on slow links. This preview has no independent security audit or secure erasure guarantee.
 
 ### Groups and channels
 

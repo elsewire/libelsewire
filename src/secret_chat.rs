@@ -1,11 +1,13 @@
 //! Secret Chats have their own pins, history, outbox and inbox cursor. Only
 //! the opaque account snapshot includes private keys and pending ciphertext.
 mod crypto;
+mod direct;
+pub(crate) mod voice;
 
 use crate::{Account, Client, Error, Op, Reply, wire};
 use crypto::{Card, Device};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use uuid::Uuid;
 use wire::secret_request::Action;
 
@@ -17,6 +19,11 @@ pub(crate) struct State {
     peers: Vec<Card>,
     messages: Vec<Message>,
     cursor: u64,
+    // Rebuild from committed history. Never trust a second persisted copy.
+    #[serde(skip)]
+    seen: HashSet<(u64, Uuid)>,
+    #[serde(skip)]
+    missing: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -52,7 +59,36 @@ fn valid_text(text: &str) -> bool {
     text.len() <= 4096 && !text.trim().is_empty() && !text.contains('\0')
 }
 
+fn valid_request(id: Uuid) -> bool {
+    id.get_version() == Some(uuid::Version::Random) && id.get_variant() == uuid::Variant::RFC4122
+}
+
+impl Message {
+    fn restored_id(&self) -> Option<Uuid> {
+        let id = Uuid::try_parse_ascii(self.request_id.as_bytes()).ok()?;
+        if !valid_request(id)
+            || id.hyphenated().encode_lower(&mut Uuid::encode_buffer()) != self.request_id.as_str()
+            || !valid_text(&self.text)
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|bytes| !self.outgoing || bytes.len() != self.text.len() + 48)
+        {
+            return None;
+        }
+        Some(id)
+    }
+}
+
 impl State {
+    // Only snapshots written before version 3 may omit the entire section.
+    pub(crate) fn legacy() -> Self {
+        Self {
+            missing: true,
+            ..Self::default()
+        }
+    }
+
     pub fn record_lookup(&mut self, peer: u64) {
         // Cloud message history may include an unverified historical username.
         self.lookups.insert(peer);
@@ -69,27 +105,17 @@ impl State {
             return None;
         }
         let id = Uuid::from_slice(&envelope.request_id).ok()?;
-        if id.get_version() != Some(uuid::Version::Random)
-            || id.get_variant() != uuid::Variant::RFC4122
-        {
-            return None;
-        }
-        let request_id = id.to_string();
-        if self
-            .messages
-            .iter()
-            .any(|m| !m.outgoing && m.peer == peer.id && m.request_id == request_id)
-        {
+        let key = (peer.id, id);
+        if !valid_request(id) || self.seen.contains(&key) {
             return None;
         }
         let text = self.device.as_ref()?.open(peer, id, &envelope.ciphertext)?;
-        if !valid_text(&text) {
-            return None;
-        }
+        // A forged envelope must not consume the real sender's replay key.
+        self.seen.insert(key);
         self.messages.push(Message {
-            peer: peer.id,
+            peer: sender.id,
             outgoing: false,
-            request_id,
+            request_id: id.to_string(),
             text,
             pending: None,
         });
@@ -98,15 +124,66 @@ impl State {
 }
 
 impl Account {
-    pub fn valid_secret_state(&self) -> bool {
+    pub fn restore_secret_state(&mut self) -> bool {
         let state = &self.secret;
-        if state.enabled && self.version < 3 {
+        if state.missing && self.version >= 3
+            || state.enabled && (self.version < 3 || self.token.len() != 32)
+        {
             return false;
         }
-        match &state.device {
-            None => state.messages.is_empty() && state.peers.is_empty() && state.cursor == 0,
-            Some(device) => self.version == 3 && self.token.len() == 32 && device.valid_for(self),
+        let Some(device) = &state.device else {
+            return state.messages.is_empty() && state.peers.is_empty() && state.cursor == 0;
+        };
+        if self.version != 3
+            || self.token.len() != 32
+            || !device.valid_for(self)
+            || state.cursor > i64::MAX as u64
+            || state.peers.is_empty() && state.cursor != 0
+        {
+            return false;
         }
+        let mut ids = HashSet::new();
+        let mut keys = HashSet::new();
+        let mut mailboxes = HashSet::new();
+        for pin in &state.peers {
+            if pin.id == 0
+                || pin.id > i64::MAX as u64
+                || device.card.overlaps(pin)
+                || !state.lookups.contains(&pin.id)
+                || !ids.insert(pin.id)
+                || !keys.insert(pin.public)
+                || !mailboxes.insert(pin.mailbox)
+                || !pin.valid_for(self)
+            {
+                return false;
+            }
+        }
+        let known: HashSet<_> = self
+            .peers
+            .iter()
+            .filter(|p| p.instance == self.me.instance)
+            .map(|p| p.id)
+            .collect();
+        if !ids.is_subset(&known) {
+            return false;
+        }
+        let mut seen = HashSet::with_capacity(state.messages.len());
+        for message in &state.messages {
+            let Some(id) = message.restored_id() else {
+                return false;
+            };
+            // Retries identify outgoing messages across all recipients by UUID.
+            let sender = if message.outgoing {
+                self.me.id
+            } else {
+                message.peer
+            };
+            if !ids.contains(&message.peer) || !seen.insert((sender, id)) {
+                return false;
+            }
+        }
+        self.secret.seen = seen;
+        true
     }
 
     fn secret_session(&self) -> Result<(), Error> {
@@ -170,7 +247,14 @@ impl Account {
     pub fn pair_secret(&mut self, peer: u64, input: &str) -> Result<(), Error> {
         self.secret_session()?;
         let device = self.secret.device.as_ref().ok_or(Error::InvalidRequest)?;
-        if !self.secret.lookups.contains(&peer) || !self.peers.iter().any(|p| p.id == peer) {
+        if !self.secret.lookups.contains(&peer)
+            || peer == 0
+            || peer > i64::MAX as u64
+            || !self
+                .peers
+                .iter()
+                .any(|p| p.id == peer && p.instance == self.me.instance)
+        {
             return Err(Error::InvalidRequest);
         }
         let card = Card::parse(self, peer, input).ok_or(Error::InvalidRequest)?;
@@ -192,9 +276,6 @@ impl Account {
 
     pub fn queue_secret(&mut self, peer: u64, text: String) -> Result<String, Error> {
         self.secret_session()?;
-        if !valid_text(&text) {
-            return Err(Error::InvalidRequest);
-        }
         let device = self.secret.device.as_ref().ok_or(Error::InvalidRequest)?;
         let pin = self.secret.peer(peer).ok_or(Error::InvalidRequest)?;
         let id = Uuid::new_v4();
