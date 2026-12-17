@@ -1,6 +1,6 @@
 # libelsewire
 
-The Elsewire 0.4.0 Rust client handles authentication, account recovery, profiles, direct messages, groups, channels, file transfers and inbox synchronization. [Android](https://github.com/elsewire/android) and the standalone verification program share this client. The app polls in the foreground. The selected server operator can read messages and attachments.
+The Elsewire 0.6.0 Rust client handles authentication, account recovery, profiles, direct messages, groups, channels, file transfers and inbox synchronization. [Android](https://github.com/elsewire/android), [Desktop](https://github.com/elsewire/desktop) and the verification programs share this client. The server operator can read cloud messages and attachments. [Secret Chats](#secret-chats-preview) add opt-in, end-to-end encrypted text for two paired sessions.
 
 ## Build and check
 
@@ -35,6 +35,12 @@ Run the [room checks](src/bin/exchange/community.rs) separately on the same disp
 cargo run --locked --bin exchange -- http://127.0.0.1:18080 http://127.0.0.1:18025 --community
 ```
 
+Run the [Secret Chats checks](src/bin/exchange/secret.rs) with `--secret-chats`. The harness exchanges text both ways, retries after a simulated lost acknowledgement and attempts to read a private mailbox from a second login of the same account. That login should receive only the cloud message, even when it supplies the paired login’s mailbox.
+
+```sh
+cargo run --locked --bin exchange -- http://127.0.0.1:18080 http://127.0.0.1:18025 --secret-chats
+```
+
 Run `exchange` separately with `--idle-check` to compare a full sync with 60 unchanged polls on a fresh account. The byte counts measure JSON returned to the adapter, excluding network traffic.
 
 A `network` error can mean DNS failure, TLS validation failure or an interrupted connection. Check the origin and server trust chain. A `rate_limited` result calls for a delay before trying again. Repeating the test consumes registration capacity.
@@ -54,7 +60,7 @@ The optional `--recovery` argument adds an interactive test. At `TRUST`, wait un
 1. Call `capabilities` and verify the selected origin and instance. Use `password_login`, `key_login` or `passkey_login` for a device-bound session. A nonempty `rp_id` signals server support for passkeys.
 2. For a portable account, pass the passphrase and file bytes separately through `execute_key`. For signup, save the encrypted output of `key_generate` and read it back before `key_signup`. The client protects the Ed25519 seed with Argon2id and AES-256-GCM, binding the file to the instance and origin. Only the public key and signature travel to the server as account proofs.
 3. On `device_proof`, sign the decoded transcript with the device's P-256 key. Submit the DER signature in base64 with `auth_continue` and the returned handle. Keep the operation on the same worker. If the next step is `totp_required`, call `verify_totp` with the new handle and a fresh code. Handles are single-use. Keep proofs, setup secrets and credentials out of logs and snapshots.
-4. Use `security` to poll device trust, pending recovery and activity independently of message catch-up. See [Identity](https://github.com/elsewire/server-identity/tree/v0.4.0#device-trust-and-recovery) for timing and revocation rules.
+4. Use `security` to poll device trust, pending recovery and activity independently of message catch-up. See [Identity](https://github.com/elsewire/server-identity/tree/v0.6.0#device-trust-and-recovery) for timing and revocation rules.
 
 ## Client boundary
 
@@ -84,6 +90,23 @@ Use an HTTPS origin without a path. TLS uses rustls, ring and bundled public roo
 | `poll` | None | Like `sync`, with a compact result when nothing changes |
 | `expire` | None | Remove an invalid token and retain only an unfinished outbox for reauthentication |
 | `logout` | None | Attempt server revocation and clear the local session |
+
+### Secret Chats preview
+
+Start with two trusted devices signed in to **different accounts** on the same origin and instance. Each login generates its own key when initialized. Exchange public cards in person or through an independently authenticated channel. Anyone who can replace a card during pairing can impersonate its owner. A server lookup alone cannot verify a key.
+
+1. On each device call `secret_init` and commit the returned snapshot. Share **only** the `secret.card` string. Repeating initialization returns the same card.
+2. Run `lookup` for the other username. Pass the resulting numeric `found.id` as `peer` and the verified public card as `card` to `secret_pair`. A peer can have one pin per session. A different card for that peer returns `conflict`.
+3. Call `secret_queue` with `peer` and nonblank `text` of up to 4096 UTF-8 bytes without NULs. Commit the snapshot before calling `secret_retry` with the returned `request_id`. Retries use the original ciphertext. Keep the pending entry on errors. Acceptance records the relay's acknowledgement and provides no delivery guarantee.
+4. Call `secret_poll` in the foreground. Commit each page before following `more`. An idle poll returns only `error` and `unchanged`. With no pins it skips the network. The client skips invalid envelopes, suppresses replays and rescans the inbox after adding each pin to catch earlier messages.
+
+Every full view includes `secret` with `card` (empty before initialization), `enabled`, numeric `peers` and `messages`. Each message has `peer`, `outgoing`, `text`, `request_id` and `status` (`pending` or `accepted`). Use `secret_preference` with a boolean `enabled` to remember the user's default for new conversations. Cloud is the initial default. The adapter chooses the explicit command family and must keep histories and compose modes separate. Never fall back to a cloud send on failure.
+
+The [envelope implementation](src/secret_chat/crypto.rs) uses [RFC 9180](https://www.rfc-editor.org/rfc/rfc9180.html) Auth mode with X25519, HKDF-SHA256 and ChaCha20-Poly1305. Each message authenticates the ordered sender and recipient cards and the request UUID. The server sees account and mailbox identifiers, request IDs, lengths and timing. It can drop, reorder or replay messages. There is no forward secrecy, rollback protection or secure erasure guarantee. Compromising a recipient key also undermines sender authentication. This preview has had no external security audit.
+
+Initialization and preference changes advance the snapshot to version 3. Older clients reject this version. The snapshot contains private keys, session credentials and plaintext history. Protect it with authenticated encryption and keep it on this device. A copy can impersonate the session. Logout, `expire` and a replacement login discard keys, pins, preferences, pending Secret Chats sends and local private history. Re-establish pairing with new sessions on both ends when replacing a pinned card.
+
+Check `expires_at_ms` before displaying cached data. At the local deadline the library returns an empty Secret Chats view and rejects Secret Chat commands. This check leaves the opaque snapshot intact. On expiry or session rejection, clear cached views, call `expire` and commit the resulting state before signing in again.
 
 ### Groups and channels
 
@@ -142,7 +165,7 @@ Start additional sessions with an empty state and `login`. Each session has a se
 2. Encrypt and atomically replace the last committed snapshot with each returned `state`, even on error. Keep the previous snapshot when the field is absent. If the write fails, stop and restore from durable storage. The snapshot contains the bearer token and message history. Never log inputs, outputs or snapshots.
 3. Save the result of `queue` **before** calling `retry`. The optional client tag is a nonzero signed 64-bit local random ID encoded as a decimal string. Replaying a tag with identical text, recipient and attachment metadata returns the existing key even after acknowledgement. A conflicting reuse fails. The local tag stays on device. A network failure triggers one automatic retry with jitter. Ambiguous outcomes stay pending. After restart use the original request ID, recipient and body. Catch-up can resolve a pending entry without another send. A definitive rejection marks the entry failed.
 4. Save the result of `sync` before calling it again. A new receipt is sent only on a subsequent call with the committed snapshot. Continue while `more` is true. Message status distinguishes server acceptance from recipient delivery. No read marker is inferred.
-5. On session expiry, sign in again on the same origin. A matching instance and account retain the outbox. Switching accounts replaces the snapshot. Logout clears local data even if the server is unreachable, so a failed revocation can leave a session valid until expiry.
+5. On session expiry, sign in again on the same origin. A matching instance and account retain the cloud outbox. Switching accounts replaces the snapshot. Logout clears local data even if the server is unreachable, so a failed revocation can leave a session valid until expiry.
 
 Use `poll` in place of `sync` when the caller can keep the last committed snapshot. An empty successful poll with no receipt changes returns only `{"error":"","unchanged":true}`. Keep the old snapshot. A consumed receipt always returns updated state, even when the subsequent inbox is empty. Android reuses a single HTTP pool per serial worker and replaces it on an origin change.
 
